@@ -1,0 +1,112 @@
+name: Test action
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  clean-project:
+    name: Clean project passes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Run action
+        id: dc
+        uses: ./
+        with:
+          project_name: fixture-clean
+          path: tests/fixtures/clean
+          artifact_name: dc-clean-${{ github.run_id }}-${{ github.run_attempt }}
+          fail_on_cvss: '7'
+
+      - name: Check results
+        env:
+          VULNS: ${{ steps.dc.outputs.vulnerabilities }}
+          REPORT_DIR: ${{ steps.dc.outputs.report_directory }}
+        run: |
+          set -x
+          test "$VULNS" = "0"
+          test -s "$REPORT_DIR/dependency-check-report.html"
+          test -s "$REPORT_DIR/dependency-check-report.json"
+          grep -q "No known vulnerabilities found." dependency-check-report.md
+
+  vulnerable-project:
+    name: Vulnerable project is reported and can fail the build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # log4j-core 2.14.1 is the Log4Shell version (CVE-2021-44228, CVSS 10)
+      - name: Download a known vulnerable jar
+        run: |
+          mkdir -p vulnerable
+          curl -fsSL -o vulnerable/log4j-core-2.14.1.jar \
+            https://repo1.maven.org/maven2/org/apache/logging/log4j/log4j-core/2.14.1/log4j-core-2.14.1.jar
+
+      - name: Run action without a threshold
+        id: report
+        uses: ./
+        with:
+          project_name: fixture-vulnerable
+          path: vulnerable
+          report_directory: reports-report
+          md_report_path: report-only.md
+          artifact_name: dc-report-${{ github.run_id }}-${{ github.run_attempt }}
+          extra_args: --format SARIF
+
+      - name: Run action with fail_on_cvss
+        id: fail
+        continue-on-error: true
+        uses: ./
+        with:
+          project_name: fixture-vulnerable
+          path: vulnerable
+          report_directory: reports-fail
+          md_report_path: fail.md
+          artifact_name: ''
+          add_report_to_summary: 'false'
+          fail_on_cvss: '9'
+
+      - name: Check results
+        env:
+          REPORT_OUTCOME: ${{ steps.report.outcome }}
+          FAIL_OUTCOME: ${{ steps.fail.outcome }}
+          VULNS: ${{ steps.report.outputs.vulnerabilities }}
+          DEPS: ${{ steps.report.outputs.vulnerable_dependencies }}
+          HIGHEST: ${{ steps.report.outputs.highest_cvss }}
+        run: |
+          set -x
+          test "$REPORT_OUTCOME" = "success"
+          test "$FAIL_OUTCOME" = "failure"
+          test "$VULNS" -gt 0
+          test "$DEPS" -ge 1
+          python3 -c "import sys; sys.exit(0 if float('$HIGHEST') >= 9 else 1)"
+          grep -q "CVE-2021-44228" report-only.md
+          test -s reports-report/dependency-check-report.sarif
+          test -s fail.md
+
+  bad-input:
+    name: Invalid fail_on_cvss is rejected
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Run action with a bad threshold
+        id: dc
+        continue-on-error: true
+        uses: ./
+        with:
+          project_name: fixture-clean
+          path: tests/fixtures/clean
+          artifact_name: ''
+          fail_on_cvss: 'high'
+
+      - name: Check it failed
+        env:
+          OUTCOME: ${{ steps.dc.outcome }}
+        run: test "$OUTCOME" = "failure"

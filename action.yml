@@ -1,62 +1,195 @@
-name: 'Dependency check and publish support action'
-description: 'A GitHub Action to perform a dependency check, convert report to Markdown, and add to summary'
+name: 'Dependency-Check with job summary'
+description: 'Runs OWASP Dependency-Check, uploads the reports, writes a short summary to the job and can fail the build on a CVSS threshold'
+author: 'Kristjan Kica'
+branding:
+  icon: 'shield'
+  color: 'blue'
+
 inputs:
   project_name:
-    description: 'The name of the project file'
+    description: 'Project name shown in the reports'
     required: true
   path:
-    description: 'The path to the project'
-    required: true
-    default: './'
-  html_report_path:
-    description: 'Path to the HTML report file'
-    required: true
-    default: 'reports/dependency-check-report.html'
+    description: 'Folder or file to scan, relative to the workspace'
+    required: false
+    default: '.'
+  report_directory:
+    description: 'Folder, relative to the workspace, where the reports are written'
+    required: false
+    default: 'reports'
+  artifact_name:
+    description: 'Name of the uploaded report artifact. Leave empty to skip the upload'
+    required: false
+    default: 'dependency-check-report'
   md_report_path:
-    description: 'Path to the Markdown report file'
-    required: true
+    description: 'Path of the Markdown summary file'
+    required: false
     default: 'dependency-check-report.md'
   add_report_to_summary:
-    description: 'Whether to add the report to the summary'
+    description: 'Add the Markdown summary to the job summary'
+    required: false
+    default: 'true'
+  fail_on_cvss:
+    description: 'Fail when any vulnerability has a CVSS score at or above this value (0-10). Leave empty to never fail'
+    required: false
+    default: ''
+  upload_sarif:
+    description: 'Upload a SARIF report to GitHub code scanning. Needs the security-events: write permission'
     required: false
     default: 'false'
+  extra_args:
+    description: 'Extra Dependency-Check CLI arguments, for example "--enableRetired --disableAssembly"'
+    required: false
+    default: ''
+
+outputs:
+  vulnerable_dependencies:
+    description: 'Number of dependencies with at least one vulnerability'
+    value: ${{ steps.summary.outputs.vulnerable_dependencies }}
+  vulnerabilities:
+    description: 'Total number of vulnerabilities found'
+    value: ${{ steps.summary.outputs.vulnerabilities }}
+  highest_cvss:
+    description: 'Highest CVSS score found, 0 when there are none'
+    value: ${{ steps.summary.outputs.highest_cvss }}
+  report_directory:
+    description: 'Folder holding the HTML, JSON and SARIF reports'
+    value: ${{ inputs.report_directory }}
+
 runs:
   using: 'composite'
   steps:
-    - name: Dependency Check
-      uses: dependency-check/Dependency-Check_Action@1.1.0
+    - name: Check runner and inputs
+      id: args
+      shell: bash
+      env:
+        RUNNER_OS_NAME: ${{ runner.os }}
+        FAIL_ON_CVSS: ${{ inputs.fail_on_cvss }}
+        UPLOAD_SARIF: ${{ inputs.upload_sarif }}
+        EXTRA_ARGS: ${{ inputs.extra_args }}
+      run: |
+        if [[ "$RUNNER_OS_NAME" != "Linux" ]]; then
+          echo "::error::This action runs Dependency-Check in a Docker container and needs a Linux runner."
+          exit 1
+        fi
+        args="--format JSON"
+        if [[ "$UPLOAD_SARIF" == "true" ]]; then
+          args="$args --format SARIF"
+        fi
+        if [[ -n "$FAIL_ON_CVSS" ]]; then
+          if ! [[ "$FAIL_ON_CVSS" =~ ^([0-9]|10)(\.[0-9]+)?$ ]]; then
+            echo "::error::fail_on_cvss must be a number from 0 to 10, got '$FAIL_ON_CVSS'."
+            exit 1
+          fi
+          args="$args --failOnCVSS $FAIL_ON_CVSS"
+        fi
+        extra="$(printf '%s' "$EXTRA_ARGS" | tr '\r\n' '  ')"
+        echo "args=$args $extra" >> "$GITHUB_OUTPUT"
+
+    - name: Run Dependency-Check
+      id: check
+      continue-on-error: true
+      # main as of 2025-12-10; the last tag (1.1.0) has no out or args inputs
+      uses: dependency-check/Dependency-Check_Action@1e54355a8b4c8abaa8cc7d0b70aa655a3bb15a6c
       with:
         project: ${{ inputs.project_name }}
         path: ${{ inputs.path }}
         format: 'HTML'
+        out: ${{ inputs.report_directory }}
+        args: ${{ steps.args.outputs.args }}
 
-    - name: Upload dependency check HTML report artifact
-      uses: actions/upload-artifact@v4
+    - name: Summarize findings
+      id: summary
+      if: ${{ !cancelled() && steps.args.outcome == 'success' }}
+      shell: bash
+      env:
+        PROJECT_NAME: ${{ inputs.project_name }}
+        REPORT_DIR: ${{ inputs.report_directory }}
+        MD_REPORT_PATH: ${{ inputs.md_report_path }}
+        ADD_TO_SUMMARY: ${{ inputs.add_report_to_summary }}
+      run: |
+        json="$REPORT_DIR/dependency-check-report.json"
+        if [[ -f "$REPORT_DIR/dependency-check-report.sarif" ]]; then
+          echo "sarif_exists=true" >> "$GITHUB_OUTPUT"
+        fi
+        if [[ ! -f "$json" ]]; then
+          echo "::warning::No JSON report found at $json, so there is nothing to summarize."
+          printf '### Dependency-Check: %s\n\nThe scan did not produce a report. See the step log.\n' "$PROJECT_NAME" > "$MD_REPORT_PATH"
+          if [[ "$ADD_TO_SUMMARY" == "true" ]]; then
+            cat "$MD_REPORT_PATH" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit 0
+        fi
+
+        # Highest available CVSS score of one vulnerability (v4, then v3, then v2)
+        jq_score='[.cvssv4?.cvssData?.baseScore?, .cvssv3?.baseScore?, .cvssv2?.score?] | map(select(. != null)) | (max // 0)'
+        rows="$(jq -c "[.dependencies[]? | select((.vulnerabilities // []) | length > 0)
+                  | {name: (.packages[0].id // .fileName),
+                     count: (.vulnerabilities | length),
+                     max: ([.vulnerabilities[] | $jq_score] | max),
+                     ids: ([.vulnerabilities[].name] | unique)}]
+                 | sort_by(-.max)" "$json")"
+        deps="$(jq 'length' <<< "$rows")"
+        vulns="$(jq '[.[].count] | add // 0' <<< "$rows")"
+        highest="$(jq '[.[].max] | max // 0' <<< "$rows")"
+
+        {
+          echo "### Dependency-Check: $PROJECT_NAME"
+          echo
+          if [[ "$deps" -eq 0 ]]; then
+            echo "No known vulnerabilities found."
+          else
+            echo "**$vulns** vulnerabilities in **$deps** dependencies. Highest CVSS score: **$highest**."
+            echo
+            echo "| Dependency | Highest CVSS | Severity | Count | IDs |"
+            echo "|---|---|---|---|---|"
+            jq -r '.[:50][] | [
+                .name,
+                .max,
+                (if .max >= 9 then "Critical" elif .max >= 7 then "High" elif .max >= 4 then "Medium" elif .max > 0 then "Low" else "Unknown" end),
+                .count,
+                ((.ids[:5] | join(", ")) + (if (.ids | length) > 5 then ", ..." else "" end))
+              ] | "| `\(.[0])` | \(.[1]) | \(.[2]) | \(.[3]) | \(.[4]) |"' <<< "$rows"
+            if [[ "$deps" -gt 50 ]]; then
+              echo
+              echo "Showing the 50 worst of $deps. The full HTML report is in the workflow artifacts."
+            fi
+          fi
+        } > "$MD_REPORT_PATH"
+
+        if [[ "$ADD_TO_SUMMARY" == "true" ]]; then
+          cat "$MD_REPORT_PATH" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        {
+          echo "vulnerable_dependencies=$deps"
+          echo "vulnerabilities=$vulns"
+          echo "highest_cvss=$highest"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Upload reports
+      if: ${{ !cancelled() && inputs.artifact_name != '' && steps.args.outcome == 'success' }}
+      uses: actions/upload-artifact@v7
       with:
-        name: dependency_check_report
-        path: ${{ inputs.html_report_path }}
+        name: ${{ inputs.artifact_name }}
+        path: ${{ inputs.report_directory }}
+        if-no-files-found: warn
 
-    - name: Install html2text
-      if: ${{ inputs.add_report_to_summary == 'true' }}
-      shell: bash
-      run: pip install html2text
+    - name: Upload SARIF to code scanning
+      if: ${{ !cancelled() && inputs.upload_sarif == 'true' && steps.summary.outputs.sarif_exists == 'true' }}
+      uses: github/codeql-action/upload-sarif@v4
+      with:
+        sarif_file: ${{ inputs.report_directory }}/dependency-check-report.sarif
+        category: dependency-check
 
-    - name: Convert HTML to Markdown using Python
-      if: ${{ inputs.add_report_to_summary == 'true' }}
+    - name: Fail if the scan failed or found vulnerabilities above the threshold
+      if: ${{ steps.check.outcome == 'failure' }}
       shell: bash
+      env:
+        FAIL_ON_CVSS: ${{ inputs.fail_on_cvss }}
       run: |
-        python -c "
-        import html2text
-        with open('${{ inputs.html_report_path }}', 'r') as f:
-            html_content = f.read()
-        markdown_content = html2text.html2text(html_content)
-        with open('${{ inputs.md_report_path }}', 'w') as f:
-            f.write(markdown_content)
-        "
-
-    - name: Add report to Summary
-      if: ${{ inputs.add_report_to_summary == 'true' }}
-      shell: bash
-      run: |
-        echo "### Dependency Check Report" >> $GITHUB_STEP_SUMMARY
-        cat ${{ inputs.md_report_path }} >> $GITHUB_STEP_SUMMARY
+        if [[ -n "$FAIL_ON_CVSS" ]]; then
+          echo "::error::Dependency-Check failed: a vulnerability has a CVSS score of at least $FAIL_ON_CVSS, or the scan itself failed. See the summary and the step log."
+        else
+          echo "::error::Dependency-Check failed. See the step log."
+        fi
+        exit 1
