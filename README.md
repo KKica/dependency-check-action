@@ -10,7 +10,7 @@ This action performs a dependency check, uploads it as an artifact and optionall
 | `path`           | The path to the project                 | `./`                                |
 | `html_report_path` | Path to the HTML report file          | `reports/dependency-check-report.html` |
 | `md_report_path` | Path to the Markdown report file        | `dependency-check-report.md`        |
-| `md_report_path` | Whether to add the report to the summary        | `false`        |
+| `add_report_to_summary` | Whether to add the report to the summary | `false`        |
 
 ## Example usage
 
